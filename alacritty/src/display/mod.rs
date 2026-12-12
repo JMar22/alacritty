@@ -44,7 +44,7 @@ use crate::config::window::Dimensions;
 use crate::config::window::StartupMode;
 use crate::display::bell::VisualBell;
 use crate::display::color::{List, Rgb};
-use crate::display::content::{RenderableContent, RenderableCursor};
+use crate::display::content::{RenderableCell, RenderableContent, RenderableCursor};
 use crate::display::cursor::IntoRects;
 use crate::display::damage::{DamageTracker, damage_y_to_viewport_y};
 use crate::display::hint::{HintMatch, HintState};
@@ -883,10 +883,7 @@ impl Display {
         if let Some(vi_cursor_point) = vi_cursor_point {
             // Indicate vi mode by showing the cursor's position in the top right corner.
             let line = (-vi_cursor_point.line.0 + size_info.bottommost_line().0) as usize;
-            let obstructed_column = Some(vi_cursor_point)
-                .filter(|point| point.line == -(display_offset as i32))
-                .map(|point| point.column);
-            self.draw_line_indicator(config, total_lines, obstructed_column, line);
+            self.draw_line_indicator(config, total_lines, Some(&cursor), line);
         } else if search_state.regex().is_some() {
             // Show current display offset in vi-less search to indicate match position.
             self.draw_line_indicator(config, total_lines, None, display_offset);
@@ -1352,7 +1349,7 @@ impl Display {
         &mut self,
         config: &UiConfig,
         total_lines: usize,
-        obstructed_column: Option<Column>,
+        vi_cursor: Option<&RenderableCursor>,
         line: usize,
     ) {
         let columns = self.size_info.columns();
@@ -1369,11 +1366,34 @@ impl Display {
         let fg = colors.line_indicator.foreground.unwrap_or(colors.primary.background);
         let bg = colors.line_indicator.background.unwrap_or(colors.primary.foreground);
 
-        // Do not render anything if it would obscure the vi mode cursor.
-        if obstructed_column.is_none_or(|obstructed_column| obstructed_column < column) {
-            let glyph_cache = &mut self.glyph_cache;
-            self.renderer.draw_string(point, fg, bg, text.chars(), &self.size_info, glyph_cache);
-        }
+        // A block cursor is drawn through cell colors, so apply it to the overlay too.
+        let block_columns = vi_cursor
+            .filter(|cursor| cursor.shape() == CursorShape::Block && cursor.point().line == 0)
+            .map(|cursor| {
+                let start = cursor.point().column.0;
+                start..start + cursor.width().get() as usize
+            });
+        let cells = text.chars().take(columns).enumerate().map(|(offset, character)| {
+            let column = point.column + offset;
+            let (fg, bg) = if block_columns.as_ref().is_some_and(|range| range.contains(&column.0))
+            {
+                (bg, fg)
+            } else {
+                (fg, bg)
+            };
+
+            RenderableCell {
+                point: Point::new(point.line, column),
+                character,
+                extra: None,
+                flags: Flags::empty(),
+                bg_alpha: 1.0,
+                fg,
+                bg,
+                underline: fg,
+            }
+        });
+        self.renderer.draw_cells(&self.size_info, &mut self.glyph_cache, cells);
     }
 
     /// Highlight damaged rects.
