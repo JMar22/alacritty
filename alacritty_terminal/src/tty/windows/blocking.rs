@@ -121,10 +121,23 @@ impl<R: Read + Send + 'static> UnblockedReader<R> {
     /// Try to read from the reader.
     pub fn try_read(&mut self, buf: &mut [u8]) -> usize {
         let waker = Waker::from(self.interest.clone());
+        let mut context = Context::from_waker(&waker);
 
-        match self.pipe.poll_drain_bytes(&mut Context::from_waker(&waker), buf) {
+        match self.pipe.poll_drain_bytes(&mut context, buf) {
             Poll::Pending => 0,
-            Poll::Ready(n) => n,
+            Poll::Ready(n) => {
+                // The pipe arms our waker only on a drain that finds it empty, and this
+                // one returned data, so nothing is armed now. The reader thread's fill
+                // runs until EOF or a full pipe and wakes nobody in between. If the
+                // consumer polls before reading again, as `EventLoop::pty_read` does
+                // after `MAX_LOCKED_READ`, output written meanwhile would wait for
+                // unrelated input. So arm the waker with an empty drain, or queue a
+                // readable event when data is already buffered.
+                if self.pipe.poll_drain_bytes(&mut context, &mut []).is_ready() {
+                    waker.wake_by_ref();
+                }
+                n
+            },
         }
     }
 }
